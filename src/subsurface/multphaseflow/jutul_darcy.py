@@ -165,6 +165,11 @@ WI_PEACEMAN_RTOL: float = 1e-10
 #:     One adjoint sweep against pre-built storage, stopping at `n_steps`. An
 #:     objective that only fires at report step k has zero adjoint contribution
 #:     from every later step, so sweeping them is wasted work.
+#:
+#: ``subsurface_well_qoi``
+#:     One objective closure per (well, rate target, time). Julia recompiles a
+#:     function every time it is redefined, so building each objective from
+#:     this single method keeps a sweep over many objectives cheap.
 _JULIA_HELPERS: str = """
 function subsurface_sensitivities_with_wells(case, result, obj, rtol)
     sens = Jutul.solve_adjoint_sensitivities(case, result, obj;
@@ -288,6 +293,20 @@ function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps, rto
         grad[k, Jutul.associated_entity(pdef)] = rsens[k]
     end
     return (reservoir = grad, models = sens)
+end
+
+# Rate: only the step at `sec` counts, in Sm3/day. Cumulative: dt * rate up to `sec`.
+function subsurface_well_qoi(well::Symbol, target, sec::Float64, is_rate::Bool)
+    return function (model, state, dt, step_info, forces)
+        t = step_info[:time]
+        if is_rate ? t != sec : t > sec
+            return 0.0
+        end
+        ctrl = forces[:Facility].control[well]
+        sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
+        rate = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
+        return is_rate ? sign * rate * si_unit(:day) : sign * dt * rate
+    end
 end
 """
 
@@ -996,40 +1015,13 @@ def well_QOI_objective(wellID: str, phaseID: str, time: Iterable[float],
         raise ValueError(f"Unknown rate type: {phaseID}")
     rate_sym = RATE_ID_MAP[phaseID]
 
-    qois = []
-    for i, sec in enumerate(time):
-        if is_rate:
-            # Instantaneous rate: contribute only at the exact step matching `sec`.
-            obj = julia.seval(
-                f"""
-                function well_QOI_{i}(model, state, dt, step_info, forces)
-                    if step_info[:time] != {sec}
-                        return 0.0
-                    end
-                    ctrl = forces[:Facility].control[Symbol("{wellID}")]
-                    sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
-                    rate = JutulDarcy.compute_well_qoi(model, state, forces, Symbol("{wellID}"), {rate_sym})
-                    return sign * rate * si_unit(:day) # rate is in Sm3/s: convert to Sm3/day
-                end
-                """
-            )
-        else:
-            # Cumulative: integrate (dt * rate) up to the horizon `sec`.
-            obj = julia.seval(
-                f"""
-                function well_QOI_{i}(model, state, dt, step_info, forces)
-                    if step_info[:time] > {sec}
-                        return 0.0
-                    end
-                    ctrl = forces[:Facility].control[Symbol("{wellID}")]
-                    sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
-                    rate = JutulDarcy.compute_well_qoi(model, state, forces, Symbol("{wellID}"), {rate_sym})
-                    return sign * dt * rate
-                end
-                """
-            )
-        qois.append(obj)
-    return qois
+    _ensure_julia_helpers(julia)
+    target = julia.seval(rate_sym)
+    well = julia.Symbol(wellID)
+    return [
+        julia.subsurface_well_qoi(well, target, float(sec), bool(is_rate))
+        for sec in time
+    ]
 
 
 # ============================================================================ #
