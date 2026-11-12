@@ -155,6 +155,8 @@ STEP_TIME_TOL: float = 0.5
 #:     ``:Reservoir`` submodel and throws the rest away, which loses
 #:     ``dJ/dWellIndices``. This repeats its post-processing but also returns the
 #:     untouched per-model sensitivities, so one adjoint solve serves both.
+#:     Like ``subsurface_sensitivities_reuse`` it takes the relative tolerance
+#:     ``rtol`` of the adjoint linear solver.
 #:
 #: ``subsurface_wi_perm_jacobian``
 #:     Differentiates JutulDarcy's own Peaceman routine, so ``dWI/dK`` follows
@@ -184,8 +186,9 @@ STEP_TIME_TOL: float = 0.5
 #:     gradient is ``H^T w`` from a single adjoint solve. Entries sharing a well
 #:     and quantity are grouped, so each ministep evaluates that quantity once.
 _JULIA_HELPERS: str = """
-function subsurface_sensitivities_with_wells(case, result, obj)
-    sens = Jutul.solve_adjoint_sensitivities(case, result, obj)
+function subsurface_sensitivities_with_wells(case, result, obj, rtol)
+    sens = Jutul.solve_adjoint_sensitivities(case, result, obj;
+        linear_solver = Jutul.select_linear_solver(case.model, mode = :adjoint, rtol = rtol))
     rmodel = JutulDarcy.reservoir_model(case.model)
     rsens = haskey(sens, :Reservoir) ? sens[:Reservoir] : sens
     grad = Jutul.data_domain_to_parameters_gradient(rmodel, rsens)
@@ -264,7 +267,7 @@ function subsurface_packed_step_times(packed)
     return [ps[i].step_info[:time] for i in 1:length(ps)]
 end
 
-function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps)
+function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps, rtol)
     # Objective sparsity is cached on the storage after the first solve, so it
     # has to be dropped between objectives -- they touch different wells.
     osp = storage.objective_sparsity
@@ -280,7 +283,7 @@ function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps)
     # tolerance, so rebuild it here. It is cheap next to the two simulators the
     # storage holds, which is what we are actually hoisting.
     storage.forward_config[:linear_solver] =
-        Jutul.select_linear_solver(case.model, mode = :adjoint, rtol = 1e-6)
+        Jutul.select_linear_solver(case.model, mode = :adjoint, rtol = rtol)
 
     @. storage.dx = 0
     @. storage.rhs = 0
@@ -1189,6 +1192,15 @@ class JutulDarcy:
             Set False for results bit-identical to the per-objective path.
             Only applies to ``adjoint_mode="sensitivities"``. Default True.
 
+        - ``adjoint_rtol`` : float
+            Relative tolerance of the adjoint linear solver, measured against
+            the whole adjoint system. At the default the gradient carries an
+            absolute error of order ``1e-5 * max|g|``, which shows up as a
+            percent-level error in cells whose gradient is ~1e-3 of the maximum
+            (e.g. the host cell of a corner well). ``1e-8`` removes it.
+            Only applies to ``adjoint_mode="sensitivities"``. Default ``1e-6``
+            (Jutul's own default).
+
         - ``optimization_targets`` : Any
             Reserved for future use.
             
@@ -1198,7 +1210,8 @@ class JutulDarcy:
     Raises
     ------
     ValueError
-        If ``reporttype``, ``output_format`` or ``adjoint_mode`` is invalid.
+        If ``reporttype``, ``output_format``, ``adjoint_mode`` or
+        ``adjoint_rtol`` is invalid.
     """
 
     def __init__(self, options: dict):
@@ -1280,6 +1293,11 @@ class JutulDarcy:
             )
         if self.weighted_parameters is not None and self.adjoint_mode != "sensitivities":
             raise ValueError("'weighted_adjoint' requires adjoint_mode 'sensitivities'")
+        self.adjoint_rtol = float(options.get("adjoint_rtol", 1e-6))
+        if not 0.0 < self.adjoint_rtol < 1.0:
+            raise ValueError(
+                f"Invalid adjoint_rtol {self.adjoint_rtol}. Must be in (0, 1)"
+            )
         self.optimization_targets = options.get("optimization_targets")
 
         # ---- PET compatibility attributes -------------------------------- #
@@ -2210,13 +2228,16 @@ class JutulDarcy:
             # sensitivities from the same adjoint solve.
             if n_steps is None:
                 out = _suppress_julia(
-                    julia, "subsurface_sensitivities_with_wells(case, res, func)"
+                    julia,
+                    "subsurface_sensitivities_with_wells("
+                    f"case, res, func, {self.adjoint_rtol})"
                 )
             else:
                 out = _suppress_julia(
                     julia,
                     "subsurface_sensitivities_reuse("
-                    f"case, adj_storage, adj_packed, func, {n_steps})"
+                    f"case, adj_storage, adj_packed, func, {n_steps}, "
+                    f"{self.adjoint_rtol})"
                 )
             return out.reservoir, out.models
 
