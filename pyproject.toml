@@ -20,6 +20,8 @@ dependencies = [
   "scikit-learn",
   "jutuldarcy",
   "pandas",
+  "p_tqdm",
+  "tqdm",
   "resdata",
   "resfo_utilities",
 ]
