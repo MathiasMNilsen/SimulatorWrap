@@ -1266,6 +1266,8 @@ class JutulDarcy:
         # multiprocessing's fork/spawn semantics.
         from juliacall import Main as julia
         julia.seval("using JutulDarcy, Jutul")
+        # Julia >= 1.12 rejects assigning an undeclared Main global from Python.
+        julia.seval("global case, res, func, adj_packed, adj_storage, grad_case")
         if self.compute_adjoints:
             _ensure_julia_helpers(julia)
 
