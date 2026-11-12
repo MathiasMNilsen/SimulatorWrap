@@ -309,6 +309,32 @@ def test_explicit_compdat_well_index_gets_no_chain_term(
 
 
 # --------------------------------------------------------------------------- #
+# Adjoint linear-solver tolerance
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("rtol", [0.0, -1e-6, 1.0, float("nan")])
+def test_adjoint_rtol_must_lie_in_zero_one(options, rtol):
+    """A tolerance outside (0, 1) is rejected when the simulator is built."""
+    with pytest.raises(ValueError, match="adjoint_rtol"):
+        JutulDarcy(_adjoint_options(options, adjoint_rtol=rtol))
+
+
+def test_adjoint_rtol_reaches_the_adjoint_solver(
+    tmp_path, options, tiny_folder, gradient_with_wi_chain_rule
+):
+    """
+    A tighter tolerance moves the gradient, but only inside the loose
+    tolerance's error (observed: ~6e-6 of the maximum gradient).
+    """
+    case_path = _copy_case_folder(tmp_path, tiny_folder, "TINY_RTOL")
+    _, grad = _run_case(case_path, _adjoint_options(options, adjoint_rtol=1e-8))
+    tight = grad.loc[GRADIENT_STEP, (GRADIENT_TARGET, "permx")]
+    default = gradient_with_wi_chain_rule  # adjoint_rtol left at its default, 1e-6
+
+    assert not np.array_equal(default, tight), "adjoint_rtol has no effect"
+    assert np.abs(tight - default).max() < 1e-4 * np.abs(default).max()
+
+
+# --------------------------------------------------------------------------- #
 # Copied permeability directions
 # --------------------------------------------------------------------------- #
 def test_copied_perm_directions_are_auto_detected(tmp_path, options, tiny_folder):
