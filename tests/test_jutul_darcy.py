@@ -10,6 +10,8 @@ from pathlib import Path
 
 import os
 import shutil
+import subprocess
+import sys
 import numpy as np
 import pandas as pd
 import pytest
@@ -307,6 +309,45 @@ def test_explicit_compdat_well_index_gets_no_chain_term(
         auto.loc[GRADIENT_STEP, (GRADIENT_TARGET, "permx")],
         off.loc[GRADIENT_STEP, (GRADIENT_TARGET, "permx")],
     )
+
+
+def test_wells_built_by_setup_vertical_well_are_permeability_derived():
+    """
+    Wells made with `setup_vertical_well` carry no `data_domain[:well_index]`,
+    but their `WellIndices` parameter is a Peaceman evaluation, so they need
+    the chain term as much as a deck with defaulted COMPDAT factors.
+
+    Runs in a subprocess: the simulator forks its workers, and a Julia session
+    in the pytest process would not survive that.
+    """
+    script = '''
+from juliacall import Main as julia
+from subsurface.multphaseflow.jutul_darcy import _well_index_perm_jacobian
+
+julia.seval("using JutulDarcy, Jutul")
+case = julia.seval("""
+let
+    mesh = CartesianMesh((5, 5, 1), (500.0, 500.0, 10.0))
+    domain = reservoir_domain(mesh, permeability = 1e-13, porosity = 0.2)
+    wells = [setup_vertical_well(domain, 1, 1, name = :Injector),
+             setup_vertical_well(domain, 5, 5, name = :Producer)]
+    sys = ImmiscibleSystem((LiquidPhase(), VaporPhase()))
+    model, parameters = setup_reservoir_model(
+        domain, sys, wells = wells, extra_out = true
+    )
+    state0 = setup_reservoir_state(
+        model, Pressure = 150e5, Saturations = [1.0, 0.0]
+    )
+    JutulCase(model, [1.0], nothing, state0 = state0, parameters = parameters)
+end
+""")
+jacobian, ncells = _well_index_perm_jacobian(case, julia, "auto")
+print("RESULT", ncells, *sorted(jacobian))
+'''
+    out = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    ).stdout
+    assert out.splitlines()[-1] == "RESULT 25 Injector Producer"
 
 
 # --------------------------------------------------------------------------- #

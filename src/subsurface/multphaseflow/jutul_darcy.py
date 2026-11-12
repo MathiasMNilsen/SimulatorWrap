@@ -214,7 +214,7 @@ function subsurface_wi_perm_jacobian(case, rtol)
     for (name, m) in pairs(model.models)
         JutulDarcy.model_or_domain_is_well(m) || continue
         dd = m.data_domain
-        WI    = dd[:well_index, p]
+        WI    = collect(case.parameters[name][:WellIndices])
         dims  = dd[:cell_dims, p]
         perm  = dd[:permeability, p]
         ntg   = dd[:net_to_gross, p]
