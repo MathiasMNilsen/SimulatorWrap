@@ -16,6 +16,10 @@ It supports:
   deck makes other quantities depend on the permeability field: a COMPDAT
   connection factor left defaulted (well-index chain rule) and PERMY/PERMZ
   produced by ``COPY`` from PERMX. Both are detected from the deck by default.
+  The objective is either one quantity at one step (a row of the sensitivity
+  matrix, one backward sweep per step -- the default) or, with
+  ``adjoint_objective="misfit"``, one least-squares misfit per well and
+  quantity over all the steps (one backward sweep in total).
 
 The wrapper communicates with Julia via :mod:`juliacall`. Heavy Julia state
 is created lazily inside worker processes so the class can be pickled for
@@ -81,6 +85,7 @@ CUMULATIVE_KEYS: frozenset[str] = frozenset({
 
 VALID_OUTPUT_FORMATS: frozenset[str] = frozenset({"list", "dict", "dataframe"})
 VALID_ADJOINT_MODES: frozenset[str]  = frozenset({"sensitivities", "optimization"})
+VALID_ADJOINT_OBJECTIVES: frozenset[str] = frozenset({"per_step", "misfit"})
 VALID_REPORT_TYPES: frozenset[str]   = frozenset({"days", "dates"})
 
 #: Map summary keyword -> (phase string, is_rate). Cumulative totals
@@ -171,6 +176,11 @@ WI_PEACEMAN_RTOL: float = 1e-10
 #:     One objective closure per (well, target, time). Julia recompiles a
 #:     function every time it is redefined, so building each objective from
 #:     this single method keeps a sweep over many objectives cheap.
+#:
+#: ``subsurface_well_misfit``
+#:     The ``adjoint_objective="misfit"`` objective of one (well, target): a
+#:     weighted least-squares misfit against observed values at several times,
+#:     so that a single backward sweep returns the gradient of the whole misfit.
 _JULIA_HELPERS: str = """
 function subsurface_sensitivities_with_wells(case, result, obj, rtol)
     sens = Jutul.solve_adjoint_sensitivities(case, result, obj;
@@ -314,6 +324,30 @@ function subsurface_well_qoi(well::Symbol, target, sec::Float64, is_rate::Bool)
         return is_rate ? sign * value * si_unit(:day) : sign * dt * value
     end
 end
+
+# Misfit: 0.5 * sum_k weights[k] * (q(secs[k]) - observed[k])^2, q in Sm3/day
+# (production positive) or bar; only the steps that end exactly at `secs` count.
+function subsurface_well_misfit(well::Symbol, target, secs, observed, weights)
+    secs = Vector{Float64}(secs)
+    observed = Vector{Float64}(observed)
+    weights = Vector{Float64}(weights)
+    is_bhp = target === JutulDarcy.BottomHolePressureTarget
+    return function (model, state, dt, step_info, forces)
+        k = findfirst(==(step_info[:time]), secs)
+        if isnothing(k)
+            return 0.0
+        end
+        value = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
+        if is_bhp
+            q = value / si_unit(:bar)
+        else
+            ctrl = forces[:Facility].control[well]
+            sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
+            q = sign * value * si_unit(:day)
+        end
+        return 0.5 * weights[k] * (q - observed[k])^2
+    end
+end
 """
 
 
@@ -363,12 +397,22 @@ class AdjointObjective:
         Either the string ``"all"`` (use the wrapper's global report points)
         or an explicit list of ``int`` days or :class:`datetime.datetime`
         objects at which to evaluate the objective.
+    observed : Any, optional
+        ``adjoint_objective="misfit"`` only: observed values (summary units)
+        of this quantity at ``steps``. One value per step, or one row per
+        ensemble member (shape ``(n_members, n_steps)``, indexed by the
+        member's position in the call).
+    weights : Any, optional
+        ``adjoint_objective="misfit"`` only: weight of each squared
+        difference; same shapes as ``observed``, or a scalar. Default 1.
     """
     wellID: str
     phase: str
     is_rate: bool
     parameters: list[str]
     steps: Any  # 'all' | list[int] | list[datetime]
+    observed: Any = None
+    weights: Any = None
 
 
 # ============================================================================ #
@@ -418,6 +462,22 @@ def _process_datatype_info(datatypes: Iterable[str]) -> list[str]:
     return out
 
 
+def _per_well(value: Any, well: str, wells: list[str]) -> Any:
+    """
+    Pick one well's share of an ``observed``/``weights`` entry.
+
+    A ``{well: values}`` dict is indexed by well. Anything else is shared by
+    every well, which is only unambiguous for a scalar or a single well.
+    """
+    if isinstance(value, dict):
+        return value[well]
+    if value is not None and len(wells) > 1 and np.ndim(value) > 0:
+        raise ValueError(
+            "'observed'/'weights' for several wells must be a {well: values} dict"
+        )
+    return value
+
+
 def _process_adjoint_info(adjoint_info: dict) -> dict[str, AdjointObjective]:
     """
     Normalise the ``adjoints`` config dict into :class:`AdjointObjective` items.
@@ -429,7 +489,8 @@ def _process_adjoint_info(adjoint_info: dict) -> dict[str, AdjointObjective]:
     Parameters
     ----------
     adjoint_info : dict
-        Raw mapping ``{datatype: {"wellID": ..., "parameters": ..., "steps": ...}}``.
+        Raw mapping ``{datatype: {"wellID": ..., "parameters": ..., "steps": ...}}``,
+        plus ``"observed"`` and ``"weights"`` for ``adjoint_objective="misfit"``.
 
     Returns
     -------
@@ -451,6 +512,8 @@ def _process_adjoint_info(adjoint_info: dict) -> dict[str, AdjointObjective]:
             info[f"{dataID}:{w}"] = AdjointObjective(
                 wellID=w, phase=phase, is_rate=is_rate,
                 parameters=list(params), steps=spec["steps"],
+                observed=_per_well(spec.get("observed"), w, wells),
+                weights=_per_well(spec.get("weights"), w, wells),
             )
     return info
 
@@ -1032,6 +1095,53 @@ def well_QOI_objective(wellID: str, phaseID: str, time: Iterable[float],
     ]
 
 
+def well_misfit_objective(wellID: str, phaseID: str, time: Iterable[float],
+                          observed: Iterable[float], weights: Iterable[float],
+                          julia=None):
+    """
+    Build the single Julia closure of a weighted least-squares misfit.
+
+    The closure is ``0.5 * sum_k weights[k] * (q(time[k]) - observed[k])**2``
+    for the instantaneous quantity ``q`` of ``phaseID`` (a rate in Sm3/day,
+    positive for production, or the bottom-hole pressure in bar), so one
+    backward sweep gives the gradient of the whole misfit.
+
+    Parameters
+    ----------
+    wellID, phaseID, julia
+        As in :func:`well_QOI_objective`.
+    time : iterable of float
+        Evaluation times in seconds.
+    observed, weights : iterable of float
+        One value per entry of ``time``.
+
+    Returns
+    -------
+    Any
+        The Julia closure.
+
+    Raises
+    ------
+    ValueError
+        If ``phaseID`` is not in :data:`RATE_ID_MAP`.
+    """
+    if julia is None:
+        from juliacall import Main as julia
+        julia.seval("using JutulDarcy")
+
+    if phaseID not in RATE_ID_MAP:
+        raise ValueError(f"Unknown rate type: {phaseID}")
+
+    _ensure_julia_helpers(julia)
+    return julia.subsurface_well_misfit(
+        julia.Symbol(wellID),
+        julia.seval(RATE_ID_MAP[phaseID]),
+        np.asarray(time, dtype=np.float64),
+        np.asarray(observed, dtype=np.float64),
+        np.asarray(weights, dtype=np.float64),
+    )
+
+
 # ============================================================================ #
 # Main wrapper
 # ============================================================================ #
@@ -1065,6 +1175,25 @@ class JutulDarcy:
 
         - ``adjoints`` : dict
             Objective/parameter spec; enables adjoint computation.
+
+        - ``adjoint_objective`` : {"per_step", "misfit"}
+            What one adjoint objective is. ``"per_step"`` (default): one
+            objective, hence one backward sweep, per requested step; the
+            gradient table has one row per step (the rows of a sensitivity
+            matrix). ``"misfit"``: ONE objective per well and quantity, the
+            weighted least-squares misfit
+            ``0.5 * sum_k weights_k * (q(t_k) - observed_k)**2`` over all the
+            requested steps, so a single backward sweep gives its gradient
+            (``J^T W r``: what a gradient-based history match needs, but not
+            the individual rows a Gauss-Newton Hessian is built from).
+            Each ``adjoints`` entry then needs ``observed`` and may carry
+            ``weights``: one value per step, shared by every member, or one
+            row per ensemble member (indexed by the member's position in the
+            call); a ``{well: values}`` dict when ``wellID`` lists several
+            wells. Only instantaneous quantities (rates, ``WBHP``) are
+            allowed. The gradient table then has a single row labelled
+            ``"misfit"`` and the objective values are stored in
+            ``attrs["objective_values"]``.
 
         - ``output_format`` : {"list", "dict", "dataframe"}
             Output container type. Default ``"dataframe"``.
@@ -1149,10 +1278,27 @@ class JutulDarcy:
         )
 
         # ---- Adjoint configuration --------------------------------------- #
+        self.adjoint_objective = options.get("adjoint_objective", "per_step")
+        if self.adjoint_objective not in VALID_ADJOINT_OBJECTIVES:
+            raise ValueError(
+                f"Invalid adjoint_objective '{self.adjoint_objective}'. "
+                f"Must be one of {sorted(VALID_ADJOINT_OBJECTIVES)}"
+            )
         if "adjoints" in options:
             self.compute_adjoints = True
             self.adjoint_info = _process_adjoint_info(options["adjoints"])
             self.eval_adjoint_funcs = options.get("eval_adjoint_funcs", False)
+            if self.adjoint_objective == "misfit":
+                for col, obj in self.adjoint_info.items():
+                    if not obj.is_rate:
+                        raise ValueError(
+                            f"adjoint_objective='misfit' needs an instantaneous "
+                            f"quantity, but {col} is cumulative"
+                        )
+                    if obj.observed is None:
+                        raise ValueError(
+                            f"adjoint_objective='misfit' needs 'observed' for {col}"
+                        )
         else:
             self.compute_adjoints = False
             self.eval_adjoint_funcs = False
@@ -1657,14 +1803,17 @@ class JutulDarcy:
         actnum_vec : np.ndarray
             Flat ACTNUM vector for full-grid embedding.
         idn : int
-            Ensemble index (used only for pbar positioning).
+            Ensemble index (pbar positioning and, with
+            ``adjoint_objective="misfit"``, this member's row of ``observed``
+            and ``weights``).
         julia : juliacall.Main
             Julia main module.
 
         Returns
         -------
         pd.DataFrame
-            Index: requested adjoint evaluation points;
+            Index: requested adjoint evaluation points (``"per_step"``) or the
+            single label ``"misfit"``;
             columns: ``(objective, parameter)`` MultiIndex.
         """
         # Optimization mode requires setting up a parameter dictionary and
@@ -1722,6 +1871,8 @@ class JutulDarcy:
         pbar = self._make_adjoint_pbar(idn)
         sim_times = np.array(jlres.time) # Unit: seconds
         adjoint_index_final = None  # captured from the last objective
+        misfit = self.adjoint_objective == "misfit"
+        objective_values: dict[str, float] = {}
 
         for col, info in pbar:
             # Resolve the evaluation points for this objective.
@@ -1733,10 +1884,30 @@ class JutulDarcy:
                 int(np.argmin(np.abs(sim_times - s))) + 1 for s in adj_seconds
             ]
 
-            funcs = well_QOI_objective(
-                info.wellID, info.phase, adj_seconds,
-                adj_step_idx, info.is_rate, julia=julia,
-            )
+            if misfit:
+                # One objective for all the steps. It is zero after the last of
+                # them, so one backward sweep from there is all that is needed.
+                n_points = len(adj_seconds)
+                observed = self._member_values(info.observed, idn, n_points, "observed")
+                weights = self._member_values(
+                    1.0 if info.weights is None else info.weights,
+                    idn, n_points, "weights",
+                )
+                funcs = [well_misfit_objective(
+                    info.wellID, info.phase, adj_seconds, observed, weights,
+                    julia=julia,
+                )]
+                horizons = [adj_seconds.max()]
+                simulated = pyres.loc[adj_index, col].to_numpy(dtype=np.float64)
+                expected_values = [0.5 * float(np.sum(weights * (simulated - observed) ** 2))]
+                adjoint_index_final = ["misfit"]
+            else:
+                funcs = well_QOI_objective(
+                    info.wellID, info.phase, adj_seconds,
+                    adj_step_idx, info.is_rate, julia=julia,
+                )
+                horizons = adj_seconds
+                expected_values = [pyres.loc[adj_index[i]][col] for i in range(len(funcs))]
 
             if self.adjoint_pbar:
                 pbar.set_description_str(f"Adjoints for {col}")
@@ -1749,7 +1920,7 @@ class JutulDarcy:
                 n_steps = None
                 if step_times is not None:
                     n_steps = int(
-                        np.searchsorted(step_times, adj_seconds[i], side="right")
+                        np.searchsorted(step_times, horizons[i], side="right")
                     ) or len(step_times)
 
                 grad, well_sens = self._solve_adjoint(julia, n_steps=n_steps)
@@ -1765,12 +1936,14 @@ class JutulDarcy:
                 # Cross-check Julia's objective evaluation against the value
                 # we already obtained from the forward extraction.
                 func_val = julia.Jutul.evaluate_objective(func, case, jlres.result)
-                expected = pyres.loc[adj_index[i]][col]
+                expected = expected_values[i]
                 assert np.isclose(func_val, expected), (
                     f"func_val: {func_val:.3e}, pyres: {expected:.3e}"
                 )
                 if self.eval_adjoint_funcs:
                     func_dict[col].append(func_val)
+                if misfit:
+                    objective_values[col] = float(func_val)
 
                 # Post-process the raw Julia gradient for each requested parameter.
                 for param in info.parameters:
@@ -1786,8 +1959,10 @@ class JutulDarcy:
         # Wrap the gradients into a multi-indexed DataFrame.
         cols = pd.MultiIndex.from_tuples(grad_dict.keys())
         adjoints = pd.DataFrame(grad_dict, columns=cols, index=adjoint_index_final)
-        adjoints.index.name = self.index[0]
+        adjoints.index.name = "objective" if misfit else self.index[0]
         adjoints.attrs = {"units": units}
+        if misfit:
+            adjoints.attrs["objective_values"] = objective_values
 
         if self.eval_adjoint_funcs:
             fun = pd.DataFrame(func_dict, index=adjoints.index)
@@ -1795,6 +1970,44 @@ class JutulDarcy:
             self.adjoint_funcs = fun
 
         return adjoints
+
+    @staticmethod
+    def _member_values(values, idn: int, n_steps: int, name: str) -> np.ndarray:
+        """
+        One ensemble member's ``observed``/``weights`` as a vector over the steps.
+
+        Parameters
+        ----------
+        values : Any
+            A scalar (used for every step), a vector with one value per step
+            (shared by all members) or a matrix with one row per member.
+        idn : int
+            Member index, selecting the row of a matrix.
+        n_steps : int
+            Number of adjoint steps of the objective.
+        name : str
+            Option name, for error messages.
+
+        Raises
+        ------
+        ValueError
+            If the member has no row or the values do not match ``n_steps``.
+        """
+        array = np.asarray(values, dtype=np.float64)
+        if array.ndim == 2:
+            if idn >= array.shape[0]:
+                raise ValueError(
+                    f"'{name}' has {array.shape[0]} rows but member {idn} was requested"
+                )
+            array = array[idn]
+        if array.ndim == 0:
+            array = np.full(n_steps, float(array))
+        if array.shape != (n_steps,):
+            raise ValueError(
+                f"'{name}' must hold one value per adjoint step ({n_steps}), "
+                f"got shape {array.shape}"
+            )
+        return array
 
     def _solve_adjoint(self, julia, n_steps: int | None = None):
         """

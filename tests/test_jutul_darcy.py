@@ -376,6 +376,117 @@ def test_adjoint_rtol_reaches_the_adjoint_solver(
 
 
 # --------------------------------------------------------------------------- #
+# Misfit objective: one backward sweep for all the steps
+# --------------------------------------------------------------------------- #
+MISFIT_STEPS = [datetime(2025, 4, 15), datetime(2028, 7, 28), GRADIENT_STEP]
+MISFIT_WEIGHTS = np.array([1.0, 2.0, 0.5])
+
+
+def _misfit_options(options: dict, observed, **entry) -> dict:
+    """Base options plus one `WOPR:PRO2` misfit over `MISFIT_STEPS`."""
+    return {
+        **options,
+        "perm_copied": True,
+        "adjoint_objective": "misfit",
+        "adjoints": {
+            "WOPR": {
+                "steps": MISFIT_STEPS,
+                "wellID": "PRO2",
+                "parameters": ["permx"],
+                "observed": observed,
+                **entry,
+            }
+        },
+    }
+
+
+def test_adjoint_objective_must_be_known(options):
+    with pytest.raises(ValueError, match="adjoint_objective"):
+        JutulDarcy(_adjoint_options(options, adjoint_objective="sum"))
+
+
+def test_misfit_objective_needs_observed_values(options):
+    with pytest.raises(ValueError, match="observed"):
+        JutulDarcy(_adjoint_options(options, adjoint_objective="misfit"))
+
+
+def test_misfit_objective_rejects_cumulative_quantities(options):
+    opts = _misfit_options(options, [1.0, 2.0, 3.0])
+    opts["adjoints"] = {"WOPT": opts["adjoints"]["WOPR"]}
+    with pytest.raises(ValueError, match="cumulative"):
+        JutulDarcy(opts)
+
+
+def test_misfit_data_for_several_wells_must_be_given_per_well(options):
+    opts = _misfit_options(options, [1.0, 2.0, 3.0], wellID=["PRO1", "PRO2"])
+    with pytest.raises(ValueError, match="well"):
+        JutulDarcy(opts)
+
+
+@pytest.mark.parametrize(
+    "values, idn, expected",
+    [
+        (2.0, 0, [2.0, 2.0, 2.0]),
+        ([1.0, 2.0, 3.0], 1, [1.0, 2.0, 3.0]),
+        ([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 1, [4.0, 5.0, 6.0]),
+    ],
+)
+def test_member_values_select_the_members_row(values, idn, expected):
+    np.testing.assert_array_equal(
+        JutulDarcy._member_values(values, idn, 3, "observed"), expected
+    )
+
+
+def test_member_values_reject_a_wrong_length_or_a_missing_row():
+    with pytest.raises(ValueError, match="one value per adjoint step"):
+        JutulDarcy._member_values([1.0, 2.0], 0, 3, "observed")
+    with pytest.raises(ValueError, match="rows"):
+        JutulDarcy._member_values([[1.0, 2.0, 3.0]], 1, 3, "observed")
+
+
+@pytest.fixture(scope="module")
+def per_step_and_misfit_gradients(tmp_path_factory, options, tiny_folder):
+    """The same three `WOPR:PRO2` observations as per-step objectives (one
+    member) and as one misfit with a different `observed` row per member."""
+    base_tmp = tmp_path_factory.mktemp("misfit")
+    case_path = _copy_case_folder(base_tmp, tiny_folder, "TINY_MISFIT")
+    log_permx = np.log(np.load(case_path / "PERMX.npy"))
+
+    per_step_options = _adjoint_options(options)
+    per_step_options["adjoints"]["WOPR"]["steps"] = MISFIT_STEPS
+    with _working_directory(case_path):
+        results, rows = JutulDarcy(per_step_options)({"log_permx": log_permx})
+
+    simulated = results.loc[MISFIT_STEPS, GRADIENT_TARGET].to_numpy()
+    observed = np.stack([0.8 * simulated + 3.0, 1.1 * simulated - 1.0])
+    misfit_options = _misfit_options(options, observed, weights=MISFIT_WEIGHTS)
+    with _working_directory(case_path):
+        _, misfit = JutulDarcy({**misfit_options, "parallel": 2})(
+            [{"log_permx": log_permx}, {"log_permx": log_permx}]
+        )
+    return simulated, observed, rows, misfit
+
+
+def test_misfit_gradient_is_the_weighted_sum_of_the_per_step_gradients(per_step_and_misfit_gradients):
+    """grad(0.5 sum w (g - d)^2) = sum w (g - d) grad(g): a single sweep has to
+    reproduce what the per-step rows give, for every member's own `observed`."""
+    simulated, observed, rows, misfit = per_step_and_misfit_gradients
+    per_step = np.stack([rows.loc[step, (GRADIENT_TARGET, "permx")] for step in MISFIT_STEPS])
+
+    for member, frame in enumerate(misfit):
+        residual = simulated - observed[member]
+        expected = (MISFIT_WEIGHTS * residual) @ per_step
+        actual = frame.loc["misfit", (GRADIENT_TARGET, "permx")]
+        np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3 * np.abs(expected).max())
+        assert frame.attrs["objective_values"][GRADIENT_TARGET] == pytest.approx(
+            0.5 * np.sum(MISFIT_WEIGHTS * residual**2)
+        )
+
+    assert list(misfit[0].index) == ["misfit"]
+    assert not np.allclose(misfit[0].iloc[0, 0], misfit[1].iloc[0, 0])
+
+
+# --------------------------------------------------------------------------- #
 # Copied permeability directions
 # --------------------------------------------------------------------------- #
 def test_copied_perm_directions_are_auto_detected(tmp_path, options, tiny_folder):
