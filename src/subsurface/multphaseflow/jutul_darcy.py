@@ -85,16 +85,16 @@ VALID_REPORT_TYPES: frozenset[str]   = frozenset({"days", "dates"})
 
 #: Map summary keyword -> (phase string, is_rate). Cumulative totals
 #: (``WxPT``) are marked ``is_rate=False``; instantaneous rates (``WxPR``,
-#: ``WxIR``) are marked ``is_rate=True``.
+#: ``WxIR``) and the bottom-hole pressure (``WBHP``) are marked ``is_rate=True``.
 PHASE_MAP: dict[str, tuple[str, bool]] = {
     "WOPT": ("oil", False),    "WGPT": ("gas", False),
     "WWPT": ("water", False),  "WLPT": ("liquid", False),
     "WOPR": ("oil", True),     "WGPR": ("gas", True),
     "WWPR": ("water", True),   "WWIR": ("water", True),
-    "WLPR": ("liquid", True),
+    "WLPR": ("liquid", True),  "WBHP": ("bhp", True),
 }
 
-#: Map a phase name to the corresponding JutulDarcy rate-target type name.
+#: Map a phase name to the corresponding JutulDarcy well-target type name.
 RATE_ID_MAP: dict[str, str] = {
     "mass":   "TotalSurfaceMassRate",
     "liquid": "SurfaceLiquidRateTarget",
@@ -102,6 +102,7 @@ RATE_ID_MAP: dict[str, str] = {
     "oil":    "SurfaceOilRateTarget",
     "gas":    "SurfaceGasRateTarget",
     "rate":   "TotalRateTarget",
+    "bhp":    "BottomHolePressureTarget",
 }
 
 #: Display units for known summary keywords (metric system).
@@ -111,7 +112,7 @@ UNIT_MAP: dict[str, str] = {
     "FOPR": "Sm3/day", "FGPR": "Sm3/day", "FWPR": "Sm3/day",
     "FLPR": "Sm3/day", "FWIR": "Sm3/day",
     "WOPR": "Sm3/day", "WGPR": "Sm3/day", "WWPR": "Sm3/day",
-    "WLPR": "Sm3/day", "WWIR": "Sm3/day",
+    "WLPR": "Sm3/day", "WWIR": "Sm3/day", "WBHP": "bar",
 }
 
 #: Permeability keywords in canonical (x, y, z) order.
@@ -167,7 +168,7 @@ WI_PEACEMAN_RTOL: float = 1e-10
 #:     from every later step, so sweeping them is wasted work.
 #:
 #: ``subsurface_well_qoi``
-#:     One objective closure per (well, rate target, time). Julia recompiles a
+#:     One objective closure per (well, target, time). Julia recompiles a
 #:     function every time it is redefined, so building each objective from
 #:     this single method keeps a sweep over many objectives cheap.
 _JULIA_HELPERS: str = """
@@ -296,16 +297,21 @@ function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps, rto
 end
 
 # Rate: only the step at `sec` counts, in Sm3/day. Cumulative: dt * rate up to `sec`.
+# Bottom-hole pressure: only the step at `sec` counts, in bar, for producers and injectors alike.
 function subsurface_well_qoi(well::Symbol, target, sec::Float64, is_rate::Bool)
+    is_bhp = target === JutulDarcy.BottomHolePressureTarget
     return function (model, state, dt, step_info, forces)
         t = step_info[:time]
         if is_rate ? t != sec : t > sec
             return 0.0
         end
+        value = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
+        if is_bhp
+            return value / si_unit(:bar)
+        end
         ctrl = forces[:Facility].control[well]
         sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
-        rate = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
-        return is_rate ? sign * rate * si_unit(:day) : sign * dt * rate
+        return is_rate ? sign * value * si_unit(:day) : sign * dt * value
     end
 end
 """
@@ -980,7 +986,9 @@ def well_QOI_objective(wellID: str, phaseID: str, time: Iterable[float],
     Each closure returns either a daily-volume contribution (``is_rate=True``,
     one time only) or the cumulative integrand over time up to a horizon
     (``is_rate=False``). The sign is flipped automatically for producers so
-    objectives are positive for "good" outcomes (e.g. produced oil).
+    objectives are positive for "good" outcomes (e.g. produced oil). The
+    bottom-hole pressure (``phaseID="bhp"``) is returned in bar at one time
+    only, without a sign flip.
 
     Parameters
     ----------
