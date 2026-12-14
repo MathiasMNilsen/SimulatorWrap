@@ -481,8 +481,8 @@ def test_copy_detection_per_direction(
 # --------------------------------------------------------------------------- #
 # Weighted adjoint (H^T w)
 # --------------------------------------------------------------------------- #
-#: Rates, an injector rate and cumulatives, so every objective branch is used.
-WEIGHTED_DATA_TYPES = DATA_TYPES + ["WOPT:PRO2", "WWPT:PRO1"]
+#: Rates, an injector rate, cumulatives and bottom-hole pressures, so every objective branch is used.
+WEIGHTED_DATA_TYPES = DATA_TYPES + ["WOPT:PRO2", "WWPT:PRO1", "WBHP:PRO1", "WBHP:INJ1"]
 
 #: Log-permeability amplitude of each Stein mode. Small enough that the
 #: response is close to cubic over the sample, where the control variate and
